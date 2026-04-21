@@ -1,70 +1,390 @@
 // Netlify Function: /api/ledger
-// GET  -> returns the full ledger state
-// POST -> overwrites the full ledger state with the body
 //
-// Uses Netlify Blobs — a free built-in key-value store.
+// Auth model:
+//   - Owner: one account with a username + password. Full read/write.
+//   - Investors: per-investor username + password. Read-only. Server filters
+//     data before sending so they only see their own stakes and the
+//     tournaments they're in. No other investors' names or amounts visible.
+//
+// State shape in Blobs:
+//   {
+//     auth: {
+//       owner: { username, passwordHash, createdAt },
+//       investors: { [investorId]: { username, passwordHash, createdAt } }
+//     },
+//     investors: [{ id, name, createdAt }],
+//     tournaments: [{ id, name, venue, buyIn, dateStr, status, cashout, expenses,
+//                     stakes: [{ id, investorId, percent, buyInPaid, payoutPaid, createdAt }],
+//                     notes, createdAt }]
+//   }
+//
+// Sessions: simple bearer tokens stored in a Blobs "sessions" store.
+//   Token -> { role: 'owner' | 'investor', investorId?: string, issuedAt }
+//   Expire after 30 days of inactivity.
 
 import { getStore } from '@netlify/blobs';
 
-const STORE_NAME = 'poker-ledger';
-const KEY = 'state';
+const DATA_STORE = 'poker-ledger';
+const DATA_KEY = 'state';
+const SESSION_STORE = 'poker-sessions';
 
-const INITIAL_STATE = {
-  investors: [],   // [{ id, name, createdAt }]
-  tournaments: [], // [{ id, name, venue, buyIn, dateStr, cashout, status, stakes, expenses, notes, createdAt }]
-  //                   stakes: [{ id, investorId, percent, amountOwed, buyInPaid, payoutPaid, notes }]
-};
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
-const CORS_HEADERS = {
+const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 };
 
-export default async (req) => {
-  if (req.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: CORS_HEADERS });
+const json = (status, body) => new Response(JSON.stringify(body), {
+  status, headers: { ...CORS, 'Content-Type': 'application/json' },
+});
+
+// --- Password hashing (SHA-256 + per-record salt) ---
+async function hashPassword(password, salt) {
+  const enc = new TextEncoder();
+  const data = enc.encode(`${salt}:${password}`);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function randomSalt() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function randomToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function verifyPassword(password, record) {
+  if (!record || !record.passwordHash || !record.salt) return false;
+  const computed = await hashPassword(password, record.salt);
+  // Constant-time-ish compare
+  if (computed.length !== record.passwordHash.length) return false;
+  let ok = 0;
+  for (let i = 0; i < computed.length; i++) {
+    ok |= computed.charCodeAt(i) ^ record.passwordHash.charCodeAt(i);
+  }
+  return ok === 0;
+}
+
+async function createCredentials(username, password) {
+  const salt = randomSalt();
+  const passwordHash = await hashPassword(password, salt);
+  return { username: username.toLowerCase().trim(), salt, passwordHash, createdAt: Date.now() };
+}
+
+// --- Default state ---
+const EMPTY_STATE = {
+  auth: { owner: null, investors: {} },
+  investors: [],
+  tournaments: [],
+};
+
+async function loadState() {
+  const store = getStore(DATA_STORE);
+  const existing = await store.get(DATA_KEY, { type: 'json' });
+  if (!existing) return { ...EMPTY_STATE };
+  return {
+    auth: existing.auth || { owner: null, investors: {} },
+    investors: existing.investors || [],
+    tournaments: existing.tournaments || [],
+  };
+}
+
+async function saveState(state) {
+  const store = getStore(DATA_STORE);
+  await store.setJSON(DATA_KEY, state);
+}
+
+// --- Sessions ---
+async function createSession(role, investorId) {
+  const store = getStore(SESSION_STORE);
+  const token = randomToken();
+  const session = { role, investorId: investorId || null, issuedAt: Date.now() };
+  await store.setJSON(token, session);
+  return token;
+}
+
+async function getSession(token) {
+  if (!token) return null;
+  const store = getStore(SESSION_STORE);
+  const session = await store.get(token, { type: 'json' });
+  if (!session) return null;
+  if (Date.now() - session.issuedAt > SESSION_TTL_MS) {
+    await store.delete(token);
+    return null;
+  }
+  return session;
+}
+
+async function deleteSession(token) {
+  if (!token) return;
+  const store = getStore(SESSION_STORE);
+  try { await store.delete(token); } catch {}
+}
+
+function getBearerToken(req) {
+  const auth = req.headers.get('authorization') || req.headers.get('Authorization');
+  if (!auth) return null;
+  const m = auth.match(/^Bearer\s+(.+)$/i);
+  return m ? m[1] : null;
+}
+
+// --- Filter state for investor role ---
+// Investor sees: only their own stake lines, stripped of other investors;
+// tournament metadata (name, venue, buy-in, date, status, cashout) is visible
+// only for tournaments they hold a stake in.
+function filterStateForInvestor(state, investorId) {
+  const tournaments = [];
+  for (const t of state.tournaments || []) {
+    const mine = (t.stakes || []).filter(s => s.investorId === investorId);
+    if (mine.length === 0) continue;
+    // Preserve financial context but strip other stakes
+    tournaments.push({
+      id: t.id,
+      name: t.name,
+      venue: t.venue,
+      buyIn: t.buyIn,
+      dateStr: t.dateStr,
+      status: t.status,
+      cashout: t.cashout,
+      expenses: t.expenses,
+      notes: '', // don't share owner's private notes
+      createdAt: t.createdAt,
+      stakes: mine, // only the investor's own stakes
+    });
+  }
+  // Only include the investor themselves in the investors array
+  const me = (state.investors || []).find(i => i.id === investorId);
+  return {
+    investors: me ? [me] : [],
+    tournaments,
+  };
+}
+
+// --- Strip auth from state before sending to client ---
+function stripAuth(state) {
+  const { auth, ...rest } = state;
+  const investorUsernames = {};
+  if (auth?.investors) {
+    for (const [id, cred] of Object.entries(auth.investors)) {
+      investorUsernames[id] = { username: cred.username };
+    }
+  }
+  return {
+    ...rest,
+    // Include only usernames (not hashes) so owner UI can show them
+    investorUsernames,
+    ownerUsername: auth?.owner?.username || null,
+  };
+}
+
+// ==========================================================================
+// HANDLERS
+// ==========================================================================
+
+async function handleGetStatus() {
+  const state = await loadState();
+  return json(200, {
+    ownerConfigured: !!state.auth?.owner,
+  });
+}
+
+async function handleSetupOwner(req) {
+  const state = await loadState();
+  if (state.auth?.owner) {
+    return json(400, { error: 'Owner already configured. Cannot re-initialize through this endpoint.' });
+  }
+  const body = await req.json().catch(() => null);
+  if (!body?.username || !body?.password) return json(400, { error: 'username and password required' });
+  if (body.password.length < 6) return json(400, { error: 'Password must be at least 6 characters' });
+  const cred = await createCredentials(body.username, body.password);
+  state.auth = { owner: cred, investors: {} };
+  await saveState(state);
+  const token = await createSession('owner');
+  return json(200, { token, role: 'owner' });
+}
+
+async function handleLogin(req) {
+  const body = await req.json().catch(() => null);
+  if (!body?.username || !body?.password) return json(400, { error: 'username and password required' });
+  const username = String(body.username).toLowerCase().trim();
+  const state = await loadState();
+
+  // Try owner
+  if (state.auth?.owner && state.auth.owner.username === username) {
+    const ok = await verifyPassword(body.password, state.auth.owner);
+    if (!ok) return json(401, { error: 'Invalid credentials' });
+    const token = await createSession('owner');
+    return json(200, { token, role: 'owner' });
   }
 
-  const store = getStore(STORE_NAME);
+  // Try investors
+  const investors = state.auth?.investors || {};
+  for (const [investorId, cred] of Object.entries(investors)) {
+    if (cred.username === username) {
+      const ok = await verifyPassword(body.password, cred);
+      if (!ok) return json(401, { error: 'Invalid credentials' });
+      // Check investor still exists
+      const investorRecord = (state.investors || []).find(i => i.id === investorId);
+      if (!investorRecord) return json(401, { error: 'Account is disabled' });
+      const token = await createSession('investor', investorId);
+      return json(200, { token, role: 'investor', investorName: investorRecord.name });
+    }
+  }
+
+  return json(401, { error: 'Invalid credentials' });
+}
+
+async function handleLogout(req) {
+  const token = getBearerToken(req);
+  await deleteSession(token);
+  return json(200, { ok: true });
+}
+
+async function handleGetState(req) {
+  const token = getBearerToken(req);
+  const session = await getSession(token);
+  if (!session) return json(401, { error: 'Not authenticated' });
+
+  const state = await loadState();
+
+  if (session.role === 'owner') {
+    return json(200, { role: 'owner', state: stripAuth(state) });
+  }
+  if (session.role === 'investor') {
+    const filtered = filterStateForInvestor(state, session.investorId);
+    const investorRecord = (state.investors || []).find(i => i.id === session.investorId);
+    return json(200, {
+      role: 'investor',
+      investorName: investorRecord?.name || '',
+      state: filtered,
+    });
+  }
+  return json(401, { error: 'Not authenticated' });
+}
+
+async function handleSaveState(req) {
+  const token = getBearerToken(req);
+  const session = await getSession(token);
+  if (!session || session.role !== 'owner') return json(403, { error: 'Owner only' });
+
+  const body = await req.json().catch(() => null);
+  if (!body || typeof body !== 'object') return json(400, { error: 'Invalid body' });
+  if (!('investors' in body) || !('tournaments' in body)) {
+    return json(400, { error: 'Missing investors or tournaments' });
+  }
+
+  const state = await loadState();
+  state.investors = body.investors || [];
+  state.tournaments = body.tournaments || [];
+  // Clean up auth.investors for any deleted investors
+  const liveIds = new Set(state.investors.map(i => i.id));
+  const cleanedInvestorAuth = {};
+  for (const [id, cred] of Object.entries(state.auth.investors || {})) {
+    if (liveIds.has(id)) cleanedInvestorAuth[id] = cred;
+  }
+  state.auth.investors = cleanedInvestorAuth;
+  await saveState(state);
+  return json(200, { ok: true });
+}
+
+async function handleSetInvestorCredentials(req) {
+  const token = getBearerToken(req);
+  const session = await getSession(token);
+  if (!session || session.role !== 'owner') return json(403, { error: 'Owner only' });
+
+  const body = await req.json().catch(() => null);
+  if (!body?.investorId || !body?.username || !body?.password) {
+    return json(400, { error: 'investorId, username, password required' });
+  }
+  if (body.password.length < 6) return json(400, { error: 'Password must be at least 6 characters' });
+
+  const state = await loadState();
+  const investor = (state.investors || []).find(i => i.id === body.investorId);
+  if (!investor) return json(404, { error: 'Investor not found' });
+
+  const username = String(body.username).toLowerCase().trim();
+
+  // Check username isn't taken by owner or another investor
+  if (state.auth?.owner?.username === username) {
+    return json(400, { error: 'That username is taken by the owner account' });
+  }
+  for (const [otherId, cred] of Object.entries(state.auth.investors || {})) {
+    if (otherId !== body.investorId && cred.username === username) {
+      return json(400, { error: 'Username already in use' });
+    }
+  }
+
+  const cred = await createCredentials(body.username, body.password);
+  state.auth.investors[body.investorId] = cred;
+  await saveState(state);
+  return json(200, { ok: true, username: cred.username });
+}
+
+async function handleRemoveInvestorCredentials(req) {
+  const token = getBearerToken(req);
+  const session = await getSession(token);
+  if (!session || session.role !== 'owner') return json(403, { error: 'Owner only' });
+  const body = await req.json().catch(() => null);
+  if (!body?.investorId) return json(400, { error: 'investorId required' });
+  const state = await loadState();
+  if (state.auth?.investors?.[body.investorId]) {
+    delete state.auth.investors[body.investorId];
+    await saveState(state);
+  }
+  return json(200, { ok: true });
+}
+
+async function handleChangeOwnerPassword(req) {
+  const token = getBearerToken(req);
+  const session = await getSession(token);
+  if (!session || session.role !== 'owner') return json(403, { error: 'Owner only' });
+  const body = await req.json().catch(() => null);
+  if (!body?.currentPassword || !body?.newPassword) {
+    return json(400, { error: 'currentPassword and newPassword required' });
+  }
+  if (body.newPassword.length < 6) return json(400, { error: 'Password must be at least 6 characters' });
+  const state = await loadState();
+  const ok = await verifyPassword(body.currentPassword, state.auth.owner);
+  if (!ok) return json(401, { error: 'Current password incorrect' });
+  const cred = await createCredentials(state.auth.owner.username, body.newPassword);
+  state.auth.owner = cred;
+  await saveState(state);
+  return json(200, { ok: true });
+}
+
+// ==========================================================================
+// ROUTER
+// ==========================================================================
+
+export default async (req) => {
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+
+  const url = new URL(req.url);
+  const action = url.searchParams.get('action') || 'state';
 
   try {
-    if (req.method === 'GET') {
-      const existing = await store.get(KEY, { type: 'json' });
-      const state = existing ?? INITIAL_STATE;
-      return new Response(JSON.stringify(state), {
-        status: 200,
-        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
-      });
-    }
+    if (req.method === 'GET' && action === 'status')   return handleGetStatus();
+    if (req.method === 'GET' && action === 'state')    return handleGetState(req);
 
     if (req.method === 'POST') {
-      const body = await req.json();
-      if (!body || typeof body !== 'object') {
-        return new Response(JSON.stringify({ error: 'Invalid body' }), {
-          status: 400, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
-        });
-      }
-      const required = ['investors', 'tournaments'];
-      for (const field of required) {
-        if (!(field in body)) {
-          return new Response(JSON.stringify({ error: `Missing field: ${field}` }), {
-            status: 400, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
-          });
-        }
-      }
-      await store.setJSON(KEY, body);
-      return new Response(JSON.stringify({ ok: true }), {
-        status: 200, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
-      });
+      if (action === 'setup-owner')       return handleSetupOwner(req);
+      if (action === 'login')             return handleLogin(req);
+      if (action === 'logout')            return handleLogout(req);
+      if (action === 'save')              return handleSaveState(req);
+      if (action === 'set-investor-auth') return handleSetInvestorCredentials(req);
+      if (action === 'remove-investor-auth') return handleRemoveInvestorCredentials(req);
+      if (action === 'change-owner-password') return handleChangeOwnerPassword(req);
     }
 
-    return new Response('Method not allowed', { status: 405, headers: CORS_HEADERS });
+    return json(404, { error: `Unknown action: ${action}` });
   } catch (err) {
     console.error('ledger function error:', err);
-    return new Response(JSON.stringify({ error: err.message || 'Server error' }), {
-      status: 500, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
-    });
+    return json(500, { error: err.message || 'Server error' });
   }
 };
 
