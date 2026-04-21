@@ -129,13 +129,23 @@ async function apiGetState(token) {
   return await res.json();
 }
 
-async function apiSave(token, state) {
+async function apiSave(token, state, baseVersion) {
   const res = await fetch(`${API_URL}?action=save`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify({ investors: state.investors, tournaments: state.tournaments }),
+    body: JSON.stringify({
+      investors: state.investors,
+      tournaments: state.tournaments,
+      baseVersion,
+    }),
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 409) {
+    const err = new Error('conflict');
+    err.conflict = true;
+    err.currentVersion = data.currentVersion;
+    throw err;
+  }
   if (!res.ok) throw new Error(data.error || 'Save failed');
   return data;
 }
@@ -482,15 +492,23 @@ function LoginScreen({ onLogin }) {
 function AuthenticatedApp({ session, onLogout }) {
   const [investors, setInvestors] = useState([]);
   const [tournaments, setTournaments] = useState([]);
-  const [investorUsernames, setInvestorUsernames] = useState({}); // owner only: { investorId: { username } }
+  const [investorUsernames, setInvestorUsernames] = useState({}); // owner only
   const [ownerUsername, setOwnerUsername] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saveStatus, setSaveStatus] = useState('idle');
   const [modal, setModal] = useState(null);
   const [tab, setTab] = useState('tournaments');
 
-  const stateRef = useRef({ investors: [], tournaments: [] });
-  useEffect(() => { stateRef.current = { investors, tournaments }; }, [investors, tournaments]);
+  // stateRef always holds the latest applied state (used by save queue)
+  const stateRef = useRef({ investors: [], tournaments: [], version: 0 });
+  useEffect(() => {
+    stateRef.current = { ...stateRef.current, investors, tournaments };
+  }, [investors, tournaments]);
+
+  // Serial save queue: pending mutations queue up and run one at a time.
+  // Prevents any out-of-order writes or races with polling.
+  const saveQueueRef = useRef(Promise.resolve());
+  const savesInFlightRef = useRef(0);
 
   const applyState = (data) => {
     setInvestors(data.state.investors || []);
@@ -502,6 +520,7 @@ function AuthenticatedApp({ session, onLogout }) {
     stateRef.current = {
       investors: data.state.investors || [],
       tournaments: data.state.tournaments || [],
+      version: data.state.version || 0,
     };
   };
 
@@ -516,6 +535,11 @@ function AuthenticatedApp({ session, onLogout }) {
           setInvestorUsernames(cached.state.investorUsernames || {});
           setOwnerUsername(cached.state.ownerUsername || null);
         }
+        stateRef.current = {
+          investors: cached.state.investors || [],
+          tournaments: cached.state.tournaments || [],
+          version: cached.state.version || 0,
+        };
       }
       try {
         const data = await apiGetState(session.token);
@@ -523,10 +547,7 @@ function AuthenticatedApp({ session, onLogout }) {
         cacheSave({ role: data.role, state: data.state });
         setSaveStatus('saved');
       } catch (e) {
-        if (e.message === 'unauthorized') {
-          onLogout();
-          return;
-        }
+        if (e.message === 'unauthorized') { onLogout(); return; }
         setSaveStatus(cached ? 'offline' : 'error');
       } finally {
         setLoading(false);
@@ -535,15 +556,21 @@ function AuthenticatedApp({ session, onLogout }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Auto-poll every 60s
+  // Auto-poll every 60s — SKIP if a save is in flight or queued
   useEffect(() => {
     const tick = async () => {
       if (document.hidden) return;
+      if (savesInFlightRef.current > 0) return; // critical: don't clobber in-flight saves
       try {
         const data = await apiGetState(session.token);
-        const current = JSON.stringify(stateRef.current);
-        const incoming = JSON.stringify({ investors: data.state.investors, tournaments: data.state.tournaments });
-        if (current !== incoming) {
+        if (savesInFlightRef.current > 0) return; // re-check post-fetch
+        // Only update if different
+        const cur = stateRef.current;
+        const same =
+          (data.state.version || 0) === cur.version &&
+          JSON.stringify(data.state.investors) === JSON.stringify(cur.investors) &&
+          JSON.stringify(data.state.tournaments) === JSON.stringify(cur.tournaments);
+        if (!same) {
           applyState(data);
           cacheSave({ role: data.role, state: data.state });
         }
@@ -556,24 +583,85 @@ function AuthenticatedApp({ session, onLogout }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const persist = async (patch) => {
-    if (session.role !== 'owner') return; // Defensive
-    const next = { ...stateRef.current, ...patch };
-    if ('investors' in patch) setInvestors(next.investors);
-    if ('tournaments' in patch) setTournaments(next.tournaments);
-    stateRef.current = next;
-    setSaveStatus('saving');
-    try {
-      await apiSave(session.token, next);
-      cacheSave({ role: session.role, state: { ...next, investorUsernames, ownerUsername } });
-      setSaveStatus('saved');
-    } catch (e) {
-      if (e.message === 'unauthorized') onLogout();
-      setSaveStatus('error');
-    }
+  // persist(mutator): mutator is a function (currentState) => newState.
+  // We use a function so each queued save works off the LATEST state, not a
+  // stale closure from when the user clicked.
+  //
+  // The save queue guarantees serial execution. On 409 conflict we pull latest,
+  // replay the mutator on top of it, and retry (up to 3 times) — this is what
+  // fixes the disappearing-stakes bug.
+  const persist = (mutator) => {
+    if (session.role !== 'owner') return Promise.resolve(); // defensive
+
+    const run = async () => {
+      savesInFlightRef.current += 1;
+      setSaveStatus('saving');
+      try {
+        let attempts = 0;
+        while (attempts < 3) {
+          attempts += 1;
+          // Build the new state on top of the current
+          const base = stateRef.current;
+          const next = mutator({
+            investors: base.investors,
+            tournaments: base.tournaments,
+          });
+          const nextState = {
+            investors: next.investors ?? base.investors,
+            tournaments: next.tournaments ?? base.tournaments,
+            version: base.version,
+          };
+
+          // Optimistic UI update
+          setInvestors(nextState.investors);
+          setTournaments(nextState.tournaments);
+          stateRef.current = nextState;
+
+          try {
+            const result = await apiSave(session.token, nextState, base.version);
+            // Bump version on success
+            stateRef.current = { ...nextState, version: result.version };
+            cacheSave({
+              role: session.role,
+              state: {
+                ...nextState,
+                version: result.version,
+                investorUsernames,
+                ownerUsername,
+              },
+            });
+            setSaveStatus('saved');
+            return;
+          } catch (e) {
+            if (e.conflict) {
+              // Pull latest, retry
+              const fresh = await apiGetState(session.token);
+              applyState(fresh);
+              cacheSave({ role: fresh.role, state: fresh.state });
+              continue; // retry loop with new base
+            }
+            if (e.message === 'unauthorized') { onLogout(); return; }
+            throw e;
+          }
+        }
+        // Exhausted retries
+        setSaveStatus('error');
+      } catch (e) {
+        console.error('persist failed', e);
+        setSaveStatus('error');
+      } finally {
+        savesInFlightRef.current -= 1;
+      }
+    };
+
+    // Chain onto the save queue — guarantees strict ordering
+    const next = saveQueueRef.current.then(run, run);
+    saveQueueRef.current = next;
+    return next;
   };
 
   const refresh = async () => {
+    if (savesInFlightRef.current > 0) return; // wait until saves settle
     setSaveStatus('saving');
     try {
       const data = await apiGetState(session.token);
@@ -587,19 +675,22 @@ function AuthenticatedApp({ session, onLogout }) {
   };
 
   // ===== Owner handlers =====
+  // IMPORTANT: Each handler passes a mutator function to persist(), not a
+  // pre-built patch. The queue runs the mutator against the LATEST state at
+  // execution time, so two quick clicks can't clobber each other.
   const addInvestor = async (name) => {
-    await persist({ investors: [...investors, { id: uid('inv'), name, createdAt: Date.now() }] });
+    await persist(cur => ({
+      investors: [...cur.investors, { id: uid('inv'), name, createdAt: Date.now() }],
+    }));
   };
   const deleteInvestor = async (id) => {
-    const newTournaments = tournaments.map(t => ({
-      ...t,
-      stakes: (t.stakes || []).filter(s => s.investorId !== id),
+    await persist(cur => ({
+      investors: cur.investors.filter(i => i.id !== id),
+      tournaments: cur.tournaments.map(t => ({
+        ...t,
+        stakes: (t.stakes || []).filter(s => s.investorId !== id),
+      })),
     }));
-    await persist({
-      investors: investors.filter(i => i.id !== id),
-      tournaments: newTournaments,
-    });
-    // Also remove their credentials
     try { await apiRemoveInvestorAuth(session.token, id); } catch {}
     setInvestorUsernames(prev => {
       const next = { ...prev };
@@ -608,7 +699,9 @@ function AuthenticatedApp({ session, onLogout }) {
     });
   };
   const renameInvestor = async (id, name) => {
-    await persist({ investors: investors.map(i => i.id === id ? { ...i, name } : i) });
+    await persist(cur => ({
+      investors: cur.investors.map(i => i.id === id ? { ...i, name } : i),
+    }));
   };
   const addTournament = async (data) => {
     const tourney = {
@@ -624,17 +717,17 @@ function AuthenticatedApp({ session, onLogout }) {
       notes: data.notes || '',
       createdAt: Date.now(),
     };
-    await persist({ tournaments: [...tournaments, tourney] });
+    await persist(cur => ({ tournaments: [...cur.tournaments, tourney] }));
   };
   const updateTournament = async (id, patch) => {
-    await persist({ tournaments: tournaments.map(t => t.id === id ? { ...t, ...patch } : t) });
+    await persist(cur => ({
+      tournaments: cur.tournaments.map(t => t.id === id ? { ...t, ...patch } : t),
+    }));
   };
   const deleteTournament = async (id) => {
-    await persist({ tournaments: tournaments.filter(t => t.id !== id) });
+    await persist(cur => ({ tournaments: cur.tournaments.filter(t => t.id !== id) }));
   };
   const addStakeToTournament = async (tournamentId, stake) => {
-    const tournament = tournaments.find(t => t.id === tournamentId);
-    if (!tournament) return;
     const newStake = {
       id: uid('stk'),
       investorId: stake.investorId,
@@ -644,22 +737,36 @@ function AuthenticatedApp({ session, onLogout }) {
       notes: stake.notes || '',
       createdAt: Date.now(),
     };
-    await updateTournament(tournamentId, { stakes: [...(tournament.stakes || []), newStake] });
+    await persist(cur => ({
+      tournaments: cur.tournaments.map(t => t.id === tournamentId
+        ? { ...t, stakes: [...(t.stakes || []), newStake] }
+        : t
+      ),
+    }));
   };
   const updateStake = async (tournamentId, stakeId, patch) => {
-    const tournament = tournaments.find(t => t.id === tournamentId);
-    if (!tournament) return;
-    const newStakes = (tournament.stakes || []).map(s => s.id === stakeId ? { ...s, ...patch } : s);
-    await updateTournament(tournamentId, { stakes: newStakes });
+    await persist(cur => ({
+      tournaments: cur.tournaments.map(t => t.id === tournamentId
+        ? { ...t, stakes: (t.stakes || []).map(s => s.id === stakeId ? { ...s, ...patch } : s) }
+        : t
+      ),
+    }));
   };
   const deleteStake = async (tournamentId, stakeId) => {
-    const tournament = tournaments.find(t => t.id === tournamentId);
-    if (!tournament) return;
-    const newStakes = (tournament.stakes || []).filter(s => s.id !== stakeId);
-    await updateTournament(tournamentId, { stakes: newStakes });
+    await persist(cur => ({
+      tournaments: cur.tournaments.map(t => t.id === tournamentId
+        ? { ...t, stakes: (t.stakes || []).filter(s => s.id !== stakeId) }
+        : t
+      ),
+    }));
   };
   const settleTournament = async (id, { cashout, status }) => {
-    await updateTournament(id, { status, cashout: status === 'cashed' ? (Number(cashout) || 0) : 0 });
+    await persist(cur => ({
+      tournaments: cur.tournaments.map(t => t.id === id
+        ? { ...t, status, cashout: status === 'cashed' ? (Number(cashout) || 0) : 0 }
+        : t
+      ),
+    }));
   };
   const setInvestorCredentials = async (investorId, username, password) => {
     await apiSetInvestorAuth(session.token, investorId, username, password);
